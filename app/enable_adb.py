@@ -23,6 +23,26 @@ import argparse, glob, os, struct, subprocess, sys, time
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROC_BITS = struct.calcsize("P") * 8   # 64 or 32
+IS_WINDOWS = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
+
+LINUX_UDEV_HINT = (
+    "Install linux/99-dji-goggles.rules into /etc/udev/rules.d/, run "
+    "'sudo udevadm control --reload-rules && sudo udevadm trigger', "
+    "and replug the goggles."
+)
+
+
+class USBAccessError(PermissionError):
+    """Raised when the host OS denies access to the USB device (e.g. missing Linux udev rule)."""
+
+
+def _is_access_error(err):
+    return getattr(err, "errno", None) == 13 or getattr(err, "backend_error_code", None) == -3
+
+
+def _is_busy_error(err):
+    return getattr(err, "errno", None) == 16 or getattr(err, "backend_error_code", None) == -6
 
 VID, PID = 0x2CA3, 0x0020
 EP_OUT, EP_IN = 0x04, 0x85
@@ -108,29 +128,67 @@ def _find_libusb0_dll():
 _BACKEND = None          # (backend_object, kind_string)
 
 def get_backend():
-    """Prefer the libusb0 (libusb-win32) backend - that is what Zadig / DJI
-    Assistant bind to MI_03-07. Fall back to libusb-1.0 for the WinUSB case."""
+    """Select a pyusb backend.
+
+    On Windows, prefer libusb0 (libusb-win32) — that is what Zadig / DJI
+    Assistant bind to MI_03-07 — then fall back to libusb-1.0 for WinUSB.
+    On Linux/macOS, prefer the system libusb-1.0 library, then libusb_package.
+    """
     global _BACKEND
     if _BACKEND is not None:
         return _BACKEND
-    dll = _find_libusb0_dll()
-    if dll:
+    if IS_WINDOWS:
+        dll = _find_libusb0_dll()
+        if dll:
+            try:
+                import usb.backend.libusb0 as lb0
+                be = lb0.get_backend(find_library=lambda n, p=dll: p)
+                if be is not None:
+                    _BACKEND = (be, "libusb0")
+                    return _BACKEND
+            except Exception:
+                pass
+        try:
+            import libusb_package
+            be = libusb_package.get_libusb1_backend()
+            if be is not None:
+                _BACKEND = (be, "libusb1")
+                return _BACKEND
+        except Exception:
+            pass
+        try:
+            import usb.backend.libusb1 as lb1
+            be = lb1.get_backend()
+            if be is not None:
+                _BACKEND = (be, "libusb1")
+                return _BACKEND
+        except Exception:
+            pass
+    else:
+        try:
+            import usb.backend.libusb1 as lb1
+            be = lb1.get_backend()
+            if be is not None:
+                _BACKEND = (be, "libusb1")
+                return _BACKEND
+        except Exception:
+            pass
+        try:
+            import libusb_package
+            be = libusb_package.get_libusb1_backend()
+            if be is not None:
+                _BACKEND = (be, "libusb1")
+                return _BACKEND
+        except Exception:
+            pass
         try:
             import usb.backend.libusb0 as lb0
-            be = lb0.get_backend(find_library=lambda n, p=dll: p)
+            be = lb0.get_backend()
             if be is not None:
                 _BACKEND = (be, "libusb0")
                 return _BACKEND
         except Exception:
             pass
-    try:
-        import libusb_package
-        be = libusb_package.get_libusb1_backend()
-        if be is not None:
-            _BACKEND = (be, "libusb1")
-            return _BACKEND
-    except Exception:
-        pass
     _BACKEND = (None, "none")
     return _BACKEND
 
@@ -144,15 +202,21 @@ def find_devices():
     return list(usb_core.find(find_all=True, idVendor=VID, idProduct=PID, backend=backend))
 
 def select_pipes(devs, iface_pref):
-    """Under the libusb-win32 driver each DJI vendor interface is a SEPARATE
-    device node. Return [(dev, ifnum, ep_out, ep_in), ...] for every node that
-    exposes a bulk OUT+IN pair, preferring the canonical MI_04 pipe."""
+    """Return [(dev, ifnum, ep_out, ep_in), ...] for every device/interface that
+    exposes a bulk OUT+IN pair, preferring the canonical MI_04 pipe.
+
+    Under Windows libusb-win32 each vendor interface is a separate device node;
+    under Linux libusb-1.0 a single composite device exposes all interfaces.
+    """
     import usb.util as u
     cands = []
+    access_err = None
     for d in devs:
         try:
             cfg = d.get_active_configuration()
-        except Exception:
+        except Exception as e:
+            if _is_access_error(e):
+                access_err = e
             continue
         for intf in cfg:
             outs = [e.bEndpointAddress for e in intf
@@ -161,6 +225,11 @@ def select_pipes(devs, iface_pref):
                    if u.endpoint_direction(e.bEndpointAddress) == u.ENDPOINT_IN]
             if outs and ins:
                 cands.append((d, intf.bInterfaceNumber, outs[0], ins[0]))
+    if not cands and access_err is not None:
+        msg = f"USB permission denied ({access_err})."
+        if IS_LINUX:
+            msg += " " + LINUX_UDEV_HINT
+        raise USBAccessError(msg) from access_err
     pref = [c for c in cands if c[1] == iface_pref and c[2] == EP_OUT and c[3] == EP_IN]
     return pref if pref else cands
 
@@ -168,12 +237,60 @@ def open_pipe(dev, ifnum):
     usb_core, u, _ = _usb()
     _, kind = get_backend()
     if kind != "libusb0":
+        # On Linux the kernel already activates the composite configuration;
+        # calling set_configuration() unconditionally can fail with EBUSY.
+        has_cfg = False
         try:
-            dev.set_configuration()
+            has_cfg = dev.get_active_configuration() is not None
+        except Exception as e:
+            if _is_access_error(e):
+                msg = f"USB permission denied ({e})."
+                if IS_LINUX:
+                    msg += " " + LINUX_UDEV_HINT
+                raise USBAccessError(msg) from e
+        if not has_cfg:
+            try:
+                dev.set_configuration()
+            except Exception as e:
+                if _is_access_error(e):
+                    msg = f"USB permission denied ({e})."
+                    if IS_LINUX:
+                        msg += " " + LINUX_UDEV_HINT
+                    raise USBAccessError(msg) from e
+        if not IS_WINDOWS:
+            try:
+                if dev.is_kernel_driver_active(ifnum):
+                    dev.detach_kernel_driver(ifnum)
+            except (NotImplementedError, Exception):
+                pass
+    try:
+        u.claim_interface(dev, ifnum)
+    except Exception as e:
+        if _is_access_error(e):
+            msg = f"USB permission denied ({e})."
+            if IS_LINUX:
+                msg += " " + LINUX_UDEV_HINT
+            raise USBAccessError(msg) from e
+        if not IS_WINDOWS and _is_busy_error(e):
+            raise RuntimeError(
+                f"USB interface {ifnum} is busy ({e}). Close other tools using the goggles and retry."
+            ) from e
+        pass
+
+
+def close_pipe(dev, ifnum=None):
+    """Release the claimed interface and dispose pyusb resources cleanly."""
+    try:
+        _, u, _ = _usb()
+    except Exception:
+        return
+    if ifnum is not None:
+        try:
+            u.release_interface(dev, ifnum)
         except Exception:
             pass
     try:
-        u.claim_interface(dev, ifnum)
+        u.dispose_resources(dev)
     except Exception:
         pass
 
@@ -282,14 +399,21 @@ def main():
         print("No DJI Goggles 3 (VID 2CA3:0020) found on USB.")
         return 5
 
-    cands = select_pipes(devs, args.iface)
+    try:
+        cands = select_pipes(devs, args.iface)
+    except USBAccessError as e:
+        print(f"USB open failed: {e}")
+        return 5
     cands = [c for c in cands if c[2] == EP_OUT and c[3] == EP_IN] or cands
     if args.bus is not None:
         cands = [c for c in cands if c[0].bus == args.bus and
                  (args.address is None or c[0].address == args.address)] or cands
     if not cands:
         print("Found DJI vendor nodes but none expose the MI_04 bulk pipe (EP 0x04/0x85).")
-        print("Check that MI_04 is bound to libusb-win32 (Zadig) and goggles are at the UI.")
+        if IS_LINUX:
+            print(f"Check udev permissions ({LINUX_UDEV_HINT}) and ensure goggles are at the UI.")
+        else:
+            print("Check that MI_04 is bound to libusb-win32 (Zadig) and goggles are at the UI.")
         return 5
     if len(cands) > 1:
         print(f"{len(cands)} candidate pipes match - pass --bus/--address to pick one:")
@@ -302,61 +426,68 @@ def main():
         open_pipe(dev, ifnum)
     except Exception as e:
         print(f"USB open failed: {e}")
+        close_pipe(dev, ifnum)
         return 5
     print(f"Opened VID 2CA3:0020 node bus {dev.bus} addr {dev.address}, interface {ifnum}, "
           f"EP OUT 0x{epo:02x} / IN 0x{epi:02x} (backend: {get_backend()[1]})")
 
-    if args.wait:
-        print(f"Polling up to {args.wait}s for a live DUML pipe...")
-        end = time.time() + args.wait
-        hit = False
-        while time.time() < end:
-            ok, _ = do_handshake(dev, epo, epi)
-            if ok:
-                hit = True
+    try:
+        if args.wait:
+            print(f"Polling up to {args.wait}s for a live DUML pipe...")
+            end = time.time() + args.wait
+            hit = False
+            while time.time() < end:
+                ok, _ = do_handshake(dev, epo, epi)
+                if ok:
+                    hit = True
+                    break
+                time.sleep(1)
+            if hit:
+                print(f"Pipe is live; settling {args.settle}s...")
+                time.sleep(args.settle)
+
+        ok, raw = do_handshake(dev, epo, epi)
+        if not ok:
+            print("No '</dji>' reply to the init handshake.")
+            print("  - Goggles must be powered ON and at the normal UI (not charge-only).")
+            print(f"  - Got {len(raw)} bytes back: {raw[:64].hex()}")
+            return 2
+        print("Handshake OK - goggles answered '</dji>'.")
+
+        if not args.enable:
+            print("\nDry run complete. Re-run with --enable to send cmd_set 07 / cmd_id 64.")
+            return 0
+
+        ids = [0x64] + [c for c in CANDIDATES if c != 0x64] if args.scan else [0x64]
+        triggered = False
+        for i, cid in enumerate(ids):
+            seq = 0x2711 + (i if args.scan else 0)
+            print(f"Sending enable: cmd_set 0x07 cmd_id 0x{cid:02x} payload 01 (seq 0x{seq:04x})")
+            try:
+                send_enable(dev, epo, epi, cid, seq)
+            except Exception as e:
+                # a write error here can itself mean the gadget already dropped off
+                print(f"  write/read raised ({e}) - checking for re-enumeration")
+            if wait_gone(dev, epi, secs=5):
+                print("  gadget dropped off the bus - enable took.")
+                triggered = True
                 break
-            time.sleep(1)
-        if hit:
-            print(f"Pipe is live; settling {args.settle}s...")
-            time.sleep(args.settle)
+            if args.scan:
+                time.sleep(0.2)
 
-    ok, raw = do_handshake(dev, epo, epi)
-    if not ok:
-        print("No '</dji>' reply to the init handshake.")
-        print("  - Goggles must be powered ON and at the normal UI (not charge-only).")
-        print(f"  - Got {len(raw)} bytes back: {raw[:64].hex()}")
-        return 2
-    print("Handshake OK - goggles answered '</dji>'.")
-
-    if not args.enable:
-        print("\nDry run complete. Re-run with --enable to send cmd_set 07 / cmd_id 64.")
-        return 0
-
-    ids = [0x64] + [c for c in CANDIDATES if c != 0x64] if args.scan else [0x64]
-    triggered = False
-    for i, cid in enumerate(ids):
-        seq = 0x2711 + (i if args.scan else 0)
-        print(f"Sending enable: cmd_set 0x07 cmd_id 0x{cid:02x} payload 01 (seq 0x{seq:04x})")
-        try:
-            send_enable(dev, epo, epi, cid, seq)
-        except Exception as e:
-            # a write error here can itself mean the gadget already dropped off
-            print(f"  write/read raised ({e}) - checking for re-enumeration")
-        if wait_gone(dev, epi, secs=5):
-            print("  gadget dropped off the bus - enable took.")
-            triggered = True
-            break
-        if args.scan:
-            time.sleep(0.2)
-
-    if not triggered:
-        print("No cmd_id caused the gadget to re-enumerate.")
-        return 3
+        if not triggered:
+            print("No cmd_id caused the gadget to re-enumerate.")
+            return 3
+    finally:
+        close_pipe(dev, ifnum)
 
     print("Waiting for adb to come online (up to 25s)...")
     if not watch_adb(adb, 25):
         print("Gadget switched but 'adb devices' shows nothing after 25s.")
-        print("  If Windows needs a driver for the new ADB interface, check Device Manager.")
+        if IS_LINUX:
+            print(f"  Check that 'adb' is installed and udev rules are loaded ({LINUX_UDEV_HINT})")
+        else:
+            print("  If Windows needs a driver for the new ADB interface, check Device Manager.")
         return 4
 
     print("\nADB is online. Identity:")

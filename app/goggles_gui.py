@@ -21,6 +21,8 @@ import webbrowser
 BASE = os.path.dirname(os.path.abspath(__file__))
 PARENT = os.path.dirname(BASE)
 sys.path.insert(0, PARENT)
+IS_WINDOWS = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
 
 try:
     import enable_adb as ea
@@ -35,7 +37,14 @@ except Exception:
 try:
     import webview
 except ImportError:
-    sys.exit("pywebview is required. Install with: pip install pywebview")
+    hint = "pywebview is required. Install with: pip install pywebview"
+    if IS_LINUX:
+        hint += (
+            "\nOn Linux, run inside a venv with system GTK/WebKit bindings:\n"
+            "  python3 -m venv --system-site-packages .venv\n"
+            "  .venv/bin/pip install pyusb pywebview"
+        )
+    sys.exit(hint)
 
 DONATE_URL = "https://buymeacoffee.com/sluggy"
 DRIVER_URL = "https://www.dji.com/downloads/softwares/dji-assistant-2-consumer-drones-series"
@@ -119,24 +128,31 @@ def find_adb():
     w = shutil.which("adb")
     if w:
         return w
-    for c in (os.path.join(BASE, "adb.exe"),
-              os.path.join(PARENT, "adb.exe"),
-              os.path.join(PARENT, "platform-tools", "adb.exe")):
+    exe = "adb.exe" if IS_WINDOWS else "adb"
+    for c in (os.path.join(BASE, exe),
+              os.path.join(PARENT, exe),
+              os.path.join(PARENT, "platform-tools", exe)):
         if os.path.exists(c):
             return c
-    # WinGet installs adb outside PATH, under a versioned package dir; the GUI
-    # would otherwise silently conclude "no goggles" because adb never runs.
-    import glob
-    hits = glob.glob(os.path.expandvars(
-        r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\Google.PlatformTools*"
-        r"\platform-tools\adb.exe"))
-    if hits:
-        return hits[0]
+    if IS_WINDOWS:
+        # WinGet installs adb outside PATH, under a versioned package dir; the GUI
+        # would otherwise silently conclude "no goggles" because adb never runs.
+        import glob
+        hits = glob.glob(os.path.expandvars(
+            r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\Google.PlatformTools*"
+            r"\platform-tools\adb.exe"))
+        if hits:
+            return hits[0]
     return "adb"
+
+
+def adb_available():
+    return os.path.isfile(ADB) or shutil.which(ADB) is not None
 
 
 ADB = find_adb()
 window = None
+_last_usb_error = ""
 
 
 def adb_shell(cmd, timeout=20):
@@ -194,21 +210,24 @@ def device_check():
 
 def duml_enable_quiet():
     """Silent auto-enable: bring adb online if goggles are on USB. Returns bool."""
+    global _last_usb_error
     if adb_list():
+        _last_usb_error = ""
         return True
+    dev = None
+    ifnum = None
     try:
         devs = ea.find_devices()
         if not devs:
+            _last_usb_error = ""
             return False
         cands = ea.select_pipes(devs, 4)
         cands = [c for c in cands if c[2] == ea.EP_OUT and c[3] == ea.EP_IN] or cands
         if not cands:
             return False
         dev, ifnum, epo, epi = cands[0]
-        try:
-            ea.open_pipe(dev, ifnum)
-        except Exception:
-            return False
+        ea.open_pipe(dev, ifnum)
+        _last_usb_error = ""
         ok, _ = ea.do_handshake(dev, epo, epi)
         if not ok:
             return False
@@ -218,40 +237,64 @@ def duml_enable_quiet():
             pass
         if not ea.wait_gone(dev, epi, secs=5):
             return False
+        ea.close_pipe(dev, ifnum)
+        dev = None
         return ea.watch_adb(ADB, 25)
+    except ea.USBAccessError as e:
+        _last_usb_error = str(e)
+        return False
     except Exception:
         return False
+    finally:
+        if dev is not None:
+            ea.close_pipe(dev, ifnum)
 
 
 def duml_enable(log):
     """Verbose enable for the install flow."""
+    global _last_usb_error
     if adb_list():
+        _last_usb_error = ""
         return True, "Already connected"
     devs = ea.find_devices()
     if not devs:
+        _last_usb_error = ""
         return False, "Goggles not detected on USB"
-    cands = ea.select_pipes(devs, 4)
+    try:
+        cands = ea.select_pipes(devs, 4)
+    except ea.USBAccessError as e:
+        _last_usb_error = str(e)
+        return False, str(e)
     cands = [c for c in cands if c[2] == ea.EP_OUT and c[3] == ea.EP_IN] or cands
     if not cands:
         return False, "Goggles detected but the USB pipe is not ready"
     dev, ifnum, epo, epi = cands[0]
     try:
-        ea.open_pipe(dev, ifnum)
-    except Exception as e:
-        return False, f"USB open failed: {e}"
-    log("Connecting to goggles...")
-    ok, raw = ea.do_handshake(dev, epo, epi)
-    if not ok:
-        return False, "Goggles are not responding. Make sure they are powered ON and at the home screen."
-    log("Connected — enabling access...")
-    try:
-        ea.send_enable(dev, epo, epi, 0x64, 0x2711)
-    except Exception:
-        pass
-    if not ea.wait_gone(dev, epi, secs=5):
-        return False, "Enable command sent but goggles did not switch modes"
+        try:
+            ea.open_pipe(dev, ifnum)
+        except ea.USBAccessError as e:
+            _last_usb_error = str(e)
+            return False, str(e)
+        except Exception as e:
+            return False, f"USB open failed: {e}"
+        _last_usb_error = ""
+        log("Connecting to goggles...")
+        ok, raw = ea.do_handshake(dev, epo, epi)
+        if not ok:
+            return False, "Goggles are not responding. Make sure they are powered ON and at the home screen."
+        log("Connected — enabling access...")
+        try:
+            ea.send_enable(dev, epo, epi, 0x64, 0x2711)
+        except Exception:
+            pass
+        if not ea.wait_gone(dev, epi, secs=5):
+            return False, "Enable command sent but goggles did not switch modes"
+    finally:
+        ea.close_pipe(dev, ifnum)
     log("Waiting for connection to settle...")
     if not ea.watch_adb(ADB, 25):
+        if IS_LINUX:
+            return False, f"ADB did not come online. Make sure 'adb' is installed and udev rules are loaded ({ea.LINUX_UDEV_HINT})"
         return False, "Connection failed to come up. Make sure DJI Assistant 2 is installed."
     return True, "Connection ready"
 
@@ -288,7 +331,10 @@ def _auto_enable_loop():
                             if duml_enable_quiet():
                                 _auto_state = "ok"
                                 log("Connection established automatically.")
-                            elif _auto_state != "hinted":
+                            elif _last_usb_error and _auto_state != "perm":
+                                _auto_state = "perm"
+                                log(_last_usb_error)
+                            elif not _last_usb_error and _auto_state != "hinted":
                                 _auto_state = "hinted"
                                 log("Handshake not connecting. Make sure the "
                                     "goggles are powered ON at the home screen "
@@ -314,6 +360,11 @@ class Api:
 
     def get_status(self):
         try:
+            if IS_LINUX and not adb_available():
+                return {
+                    "state": "error", "usb": False, "detail": None,
+                    "err": "adb not found. Install Android platform-tools (e.g. 'sudo apt install adb') and restart."
+                }
             adb_on = bool(adb_list())
             usb = False if adb_on else usb_present()
             st = device_check() if adb_on else None
@@ -331,6 +382,9 @@ class Api:
                 return {"state": state, "usb": True, "detail": st,
                         "analog": analog}
             if usb:
+                if _last_usb_error:
+                    return {"state": "error", "usb": True, "detail": None,
+                            "err": _last_usb_error}
                 # USB visible but adb not yet up - auto-enable is trying silently.
                 return {"state": "connecting", "usb": True, "detail": None,
                         "analog": None}
@@ -754,7 +808,7 @@ HTML = r"""
     <button class="analog-btn" id="analogBtn" onclick="startAnalog()" disabled>Install Analog FPV + OpenGoggles Menu</button>
     <div class="hint" id="analogHint">Unlocks after root: one click installs the analog hook, the OpenGoggles menu and boot autostart.</div>
     <div class="driver-hint" id="driverHint" style="display:none;">
-      Install <a onclick="openDriver()">DJI Assistant 2</a> — it provides the USB drivers and the firmware updater (analog requires v01.00.1600).
+      __DRIVER_HINT__
     </div>
   </div>
 
@@ -1032,17 +1086,42 @@ window.addEventListener("pywebviewready", () => {
 """
 
 
+def _render_html():
+    if IS_LINUX:
+        driver_hint = (
+            'On Linux: install <b>adb</b> and copy <code>linux/99-dji-goggles.rules</code> to '
+            '<code>/etc/udev/rules.d/</code>, reload udev, and replug the goggles. '
+            'Firmware updates to v01.00.1600 still require '
+            '<a onclick="openDriver()">DJI Assistant 2</a>.'
+        )
+    else:
+        driver_hint = (
+            'Install <a onclick="openDriver()">DJI Assistant 2</a> — it provides the USB drivers '
+            'and the firmware updater (analog requires v01.00.1600).'
+        )
+    return HTML.replace("__DRIVER_HINT__", driver_hint)
+
+
 def main():
     global window
     # Start the background auto-enable watcher
     threading.Thread(target=_auto_enable_loop, daemon=True).start()
     window = webview.create_window(
         "Goggles Root \u2014 DJI Goggles 3 persistent root",
-        html=HTML, js_api=Api(),
+        html=_render_html(), js_api=Api(),
         width=940, height=820, min_size=(760, 640),
         background_color="#0b0e14",
     )
-    webview.start()
+    try:
+        webview.start()
+    except Exception as e:
+        if IS_LINUX:
+            sys.exit(
+                f"Failed to start pywebview GUI on Linux: {e}\n"
+                "Install GTK + WebKit2GTK bindings (e.g. Debian/Ubuntu: "
+                "sudo apt install python3-gi gir1.2-webkit2-4.1) or PyQt6-WebEngine."
+            )
+        raise
 
 
 if __name__ == "__main__":

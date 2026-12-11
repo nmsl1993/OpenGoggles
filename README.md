@@ -17,6 +17,8 @@ Built by **Sluggy** — ☕ [buymeacoffee.com/sluggy](https://buymeacoffee.com/s
 
 ## Quick start
 
+### Windows
+
 **Before you start:** a Windows PC, Python 3.9+ (`pip install pyusb pywebview`),
 DJI Assistant 2 installed (it provides the USB drivers), and goggles on firmware
 **v01.00.1600**.
@@ -26,6 +28,38 @@ DJI Assistant 2 installed (it provides the USB drivers), and goggles on firmware
 3. **Follow the GUI** — plug in and power the goggles, click **Root Goggles**,
    wait for the verify step, then click **Install Analog FPV + OpenGoggles Menu**.
 4. **On the goggles** — hold the **BACK** button to open the menu.
+
+### Linux
+
+**Before you start:** Python 3.9+, `adb`, `libusb-1.0`, GTK/WebKit2GTK (or Qt)
+for `pywebview`, and goggles already on firmware **v01.00.1600** (DJI Assistant 2
+is not needed for USB drivers on Linux, only if you need to update firmware).
+
+1. **Install system packages:**
+   - Debian / Ubuntu:
+     `sudo apt install adb libusb-1.0-0 python3-venv python3-gi gir1.2-webkit2-4.1`
+   - Fedora:
+     `sudo dnf install android-tools libusb1 python3-gobject webkit2gtk4.1`
+   - Arch:
+     `sudo pacman -S android-tools libusb python-gobject webkit2gtk-4.1`
+2. **Install the udev rule** (allows non-root USB + ADB access to the goggles):
+   ```bash
+   sudo cp linux/99-dji-goggles.rules /etc/udev/rules.d/
+   sudo udevadm control --reload-rules && sudo udevadm trigger
+   ```
+   Unplug and replug the goggles afterwards.
+3. **Create a virtualenv and install Python deps** (`--system-site-packages` keeps system GTK/WebKit bindings visible):
+   ```bash
+   python3 -m venv --system-site-packages .venv
+   .venv/bin/pip install pyusb pywebview
+   ```
+4. **Run the installer:**
+   ```bash
+   ./start_opengoggles.sh
+   ```
+5. **Follow the GUI** — plug in and power the goggles, click **Root Goggles**,
+   wait for the verify step, then click **Install Analog FPV + OpenGoggles Menu**.
+6. **On the goggles** — hold the **BACK** button to open the menu.
 
 That's the whole thing. No PC needed afterwards: every power cycle the goggles
 re-hook their own modem and re-open the menu automatically.
@@ -76,7 +110,9 @@ analog button and points you at DJI Assistant 2 to update first.
 
 | Path | Purpose |
 |---|---|
-| `Start OpenGoggles.bat` | Double-click launcher |
+| `Start OpenGoggles.bat` | Double-click launcher (Windows) |
+| `start_opengoggles.sh` | Launcher script (Linux) |
+| `linux/` | udev rules (`99-dji-goggles.rules`) for non-root USB & ADB access |
 | `app/` | GUI, install/unroot pipeline, DUML handshake, boot payload, `libusb0.dll` |
 | `analog_bundle/` | Everything the install button pushes: tools, hook, daemon, mods, themes |
 | `docs/` | Screenshots |
