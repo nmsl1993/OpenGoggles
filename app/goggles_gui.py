@@ -24,6 +24,10 @@ sys.path.insert(0, PARENT)
 IS_WINDOWS = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
 
+if IS_LINUX:
+    # Avoid WebKit2GTK DMA-BUF/GBM blank-window failures on NVIDIA / xrdp / VMs.
+    os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+
 try:
     import enable_adb as ea
 except Exception as e:

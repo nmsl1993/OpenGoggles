@@ -39,4 +39,8 @@ if [ ! -f /etc/udev/rules.d/99-dji-goggles.rules ]; then
   echo "  sudo udevadm control --reload-rules && sudo udevadm trigger" >&2
 fi
 
+# Work around WebKit2GTK DMA-BUF/GBM rendering failures on NVIDIA / xrdp / VMs
+# (blank window with "Failed to create GBM buffer" / "nv_gbm_create_device_native").
+export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+
 exec "$PYEXE" app/goggles_gui.py "$@"
